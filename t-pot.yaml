@@ -1,0 +1,280 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  T-Pot (multi honeypot platform) on a single EC2 instance in an isolated VPC.
+  Honeypot ports 1-64000 are open to the internet; management ports (>64000) are
+  closed and reached only via SSM Session Manager port forwarding.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: "1 VPC/1 public subnet/1 EC2(Debian13) -> T-Pot Hive (docker); admin via SSM only"
+    must:
+      - "deploy only in a dedicated personal account; never share VPC w/ other workloads"
+      - "no stack update during observation: AMI param re-resolves -> instance replace -> data lost"
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "EC2" }
+        Parameters: [InstanceType, VolumeSize, LatestAmiId]
+      - Label: { default: "T-Pot" }
+        Parameters: [TPotCommit, WebUser]
+      - Label: { default: "Cost guard (optional)" }
+        Parameters: [BudgetAmountUsd, BudgetEmail]
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.xlarge
+    AllowedValues: [t3.xlarge, m7i-flex.xlarge, m7i.xlarge, r7i.large]
+    Description: T-Pot Hive needs 16GB RAM.
+  VolumeSize:
+    Type: Number
+    Default: 128
+    MinValue: 64
+    MaxValue: 512
+    Description: Root EBS size (GiB). Hive recommends 256; 128 is enough for a short run.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/debian/release/13/latest/amd64
+    Description: Debian 13 (amd64). The T-Pot installer only accepts Debian 13 / Ubuntu 26.04.
+  TPotCommit:
+    Type: String
+    Default: 9c3ae4aea976a63ef1f655598a4383c0cb7e140c
+    AllowedPattern: "^[0-9a-f]{40}$"
+    Description: telekom-security/tpotce commit to install (pinned for reproducibility).
+  WebUser:
+    Type: String
+    Default: tpotadmin
+    AllowedPattern: "^[A-Za-z0-9_.-]{3,32}$"
+    Description: T-Pot WebUI user. The password is generated on the instance.
+  BudgetAmountUsd:
+    Type: Number
+    Default: 100
+    Description: Monthly budget (USD) for the cost alert.
+  BudgetEmail:
+    Type: String
+    Default: ""
+    Description: Email for the budget alert. Leave empty to skip creating the budget.
+
+Conditions:
+  HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, ""]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Network: dedicated VPC so a compromised honeypot cannot reach anything else
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.64.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-vpc" }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-igw" }
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.64.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public" }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public-rt" }
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # ---------------------------------------------------------------------------
+  # Security group
+  # ---------------------------------------------------------------------------
+  HoneypotSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Intentional 0.0.0.0/0 ingress: this is a honeypot, attracting attacks is the purpose.
+          T-Pot puts honeypots on <=64000 and management on >64000 (64294/64295/64297),
+          so one range rule separates attack surface from admin. Egress limited so a
+          compromised container cannot scan/spam others; SG is stateful, replies to
+          attackers still flow. Amazon DNS/Time Sync are not filtered by SGs.
+        must:
+          - "never open 64001-65535 to the internet (T-Pot admin ports)"
+          - "egress 80/443 needed: apt, GitHub, ghcr.io, SSM, Sicherheitstacho"
+        mutable: review-required
+    Properties:
+      GroupDescription: T-Pot honeypot ports open to the internet, management ports closed
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 1, ToPort: 64000, CidrIp: 0.0.0.0/0, Description: "Honeypots (TCP)" }
+        - { IpProtocol: udp, FromPort: 1, ToPort: 64000, CidrIp: 0.0.0.0/0, Description: "Honeypots (UDP)" }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: "HTTP (apt, public IP lookup)" }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "HTTPS (GitHub, ghcr.io, SSM, data submission)" }
+        - { IpProtocol: udp, FromPort: 53, ToPort: 53, CidrIp: 0.0.0.0/0, Description: "DNS (T-Pot public IP lookup via OpenDNS)" }
+        - { IpProtocol: tcp, FromPort: 53, ToPort: 53, CidrIp: 0.0.0.0/0, Description: "DNS over TCP" }
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-sg" }
+
+  # ---------------------------------------------------------------------------
+  # IAM: SSM only (least privilege; the instance is assumed to be hostile)
+  # ---------------------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        must:
+          - "SSM core only; do not add permissions - honeypot may be compromised"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------------------------------------------------------------------------
+  # T-Pot instance
+  # ---------------------------------------------------------------------------
+  TPotInstance:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          UserData installs SSM agent FIRST so manual recovery via Session Manager
+          works even if the T-Pot install fails. Installer refuses root -> run as
+          default user 'admin' (passwordless sudo from cloud-init). WebUI password
+          generated on-instance -> never in template/UserData.
+        must:
+          - "Debian 13 only (installer hard-fails on other versions)"
+          - ">=16GB RAM (Elasticsearch 4g + Logstash 2g + Kibana 1g + honeypots)"
+          - "IMDSv2 hop limit 1: containers must not reach instance credentials"
+        mutability:
+          ImageId: must-never-change
+          UserData: must-never-change
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref HoneypotSecurityGroup]
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref VolumeSize
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-tpot" }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee -a /var/log/tpot-userdata.log) 2>&1
+          export DEBIAN_FRONTEND=noninteractive
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > /var/log/tpot-launch-time
+
+          # 1. SSM Agent (not preinstalled on Debian AMIs). Done first on purpose.
+          curl -fsSL -o /tmp/amazon-ssm-agent.deb \
+            "https://s3.${AWS::Region}.amazonaws.com/amazon-ssm-${AWS::Region}/latest/debian_amd64/amazon-ssm-agent.deb"
+          dpkg -i /tmp/amazon-ssm-agent.deb
+          systemctl enable --now amazon-ssm-agent
+
+          # 2. WebUI credentials, generated here and readable by root only
+          WEB_PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24 || true)
+          install -m 600 /dev/null /root/tpot-web-credentials
+          printf 'user: %s\npassword: %s\n' '${WebUser}' "$WEB_PW" > /root/tpot-web-credentials
+
+          # 3. Unattended T-Pot install as the default user (installer refuses root)
+          cd /home/admin
+          sudo -u admin -H curl -fsSL -o /home/admin/install.sh \
+            "https://raw.githubusercontent.com/telekom-security/tpotce/${TPotCommit}/install.sh"
+          sudo -u admin -H bash /home/admin/install.sh -s -t h -b "${TPotCommit}" -u "${WebUser}" -p "$WEB_PW"
+
+          echo "T-Pot install finished, rebooting" && shutdown -r +1
+
+  # ---------------------------------------------------------------------------
+  # Cost guard (optional)
+  # ---------------------------------------------------------------------------
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetEmail
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetAmountUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetEmail }
+
+Outputs:
+  InstanceId:
+    Value: !Ref TPotInstance
+  PublicIp:
+    Value: !GetAtt TPotInstance.PublicIp
+  ShellCommand:
+    Description: Open a shell (then `sudo cat /root/tpot-web-credentials`).
+    Value: !Sub "aws ssm start-session --region ${AWS::Region} --target ${TPotInstance}"
+  WebUiPortForwardCommand:
+    Description: Forward the T-Pot WebUI, then open https://localhost:64297
+    Value: !Sub >-
+      aws ssm start-session --region ${AWS::Region} --target ${TPotInstance}
+      --document-name AWS-StartPortForwardingSession
+      --parameters '{"portNumber":["64297"],"localPortNumber":["64297"]}'
