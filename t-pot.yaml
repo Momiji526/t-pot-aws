@@ -211,8 +211,10 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -euxo pipefail
+          set -euo pipefail
+          install -m 600 /dev/null /var/log/tpot-userdata.log
           exec > >(tee -a /var/log/tpot-userdata.log) 2>&1
+          set -x
           export DEBIAN_FRONTEND=noninteractive
           date -u +"%Y-%m-%dT%H:%M:%SZ" > /var/log/tpot-launch-time
 
@@ -222,7 +224,9 @@ Resources:
           dpkg -i /tmp/amazon-ssm-agent.deb
           systemctl enable --now amazon-ssm-agent
 
-          # 2. WebUI credentials, generated here and readable by root only
+          # 2. WebUI credentials, generated here and readable by root only.
+          #    xtrace stays off from here on so the password never reaches any log.
+          set +x
           WEB_PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24 || true)
           install -m 600 /dev/null /root/tpot-web-credentials
           printf 'user: %s\npassword: %s\n' '${WebUser}' "$WEB_PW" > /root/tpot-web-credentials
